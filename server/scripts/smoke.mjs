@@ -94,6 +94,19 @@ try {
     assert.equal(users[0].id, alice.userId);
   });
 
+  await check('switching rooms leaves the old room and sends the new (empty) board', async () => {
+    const a2 = connect();
+    await join(a2, { userId: randomUUID(), name: 'Mover' });
+    const leftOld = next(a, 'users-updated', (u) => !u.some((x) => x.name === 'Mover'));
+    const board = next(a2, 'room-state');
+    a2.emit('join-room', { roomId: `${room}-other`, userId: randomUUID() });
+    assert.deepEqual(await board, []);
+    await leftOld;
+    const drawnInOld = next(a2, 'drawing', () => true, 800);
+    a.emit('draw', { id: 'x', points: [], color: '#000000', size: 2, tool: 'pen' });
+    await assert.rejects(drawnInOld);
+  });
+
   console.log('all smoke checks passed');
 } catch (err) {
   console.error('FAIL:', err.message);

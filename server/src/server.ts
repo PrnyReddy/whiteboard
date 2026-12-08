@@ -52,6 +52,9 @@ Promise.all([
 // Presence: one profile per user in a Redis hash; who is online comes from live sockets.
 const usersKey = (roomId: string) => `room:${roomId}:users`;
 const PRESENCE_TTL_SECONDS = 24 * 60 * 60;
+const boardKey = (roomId: string) => `room:${roomId}:state`;
+// A board nobody draws on for this long is deleted by Redis.
+const BOARD_TTL_SECONDS = 7 * 24 * 60 * 60;
 // Wait before announcing a leave, so a page refresh does not flash the user out of the list.
 const LEAVE_GRACE_MS = 3000;
 // Refresh lastActive from cursor movement at most this often.
@@ -98,6 +101,11 @@ io.on('connection', (socket) => {
     const join = parseJoin(payload);
     if (!join) return;
     const { roomId, userId } = join;
+    const prevRoom = socket.data.roomId;
+    if (prevRoom && prevRoom !== roomId) {
+      socket.leave(prevRoom);
+      broadcastUsers(prevRoom);
+    }
     socket.data.userId = userId;
     socket.data.roomId = roomId;
     socket.join(roomId);
@@ -122,11 +130,9 @@ io.on('connection', (socket) => {
     await broadcastUsers(roomId);
 
     try {
-      const stateStr = await stateClient.get(`room:${roomId}:state`);
-      if (stateStr) {
-        const paths = JSON.parse(stateStr);
-        socket.emit('room-state', paths);
-      }
+      // Always send, even empty: a client switching rooms must drop the previous board.
+      const stateStr = await stateClient.get(boardKey(roomId));
+      socket.emit('room-state', stateStr ? JSON.parse(stateStr) : []);
     } catch (err) {
       console.error('Error fetching state', err);
     }
@@ -153,10 +159,11 @@ io.on('connection', (socket) => {
     const roomId = socket.data.roomId;
     if (!roomId) return;
     try {
-      const stateStr = await stateClient.get(`room:${roomId}:state`);
+      const stateStr = await stateClient.get(boardKey(roomId));
       const paths = stateStr ? JSON.parse(stateStr) : [];
       paths.push(data);
-      await stateClient.set(`room:${roomId}:state`, JSON.stringify(paths));
+      await stateClient.set(boardKey(roomId), JSON.stringify(paths));
+      await stateClient.expire(boardKey(roomId), BOARD_TTL_SECONDS);
     } catch (err) {
       console.error('Error saving path', err);
     }
