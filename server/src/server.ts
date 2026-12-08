@@ -82,9 +82,7 @@ const legacyBoardKey = (roomId: string) => `room:${roomId}:state`;
 const BOARD_TTL_SECONDS = 7 * 24 * 60 * 60;
 const MAX_PATHS_PER_BOARD = 5000;
 
-async function migrateLegacyBoard(roomId: string) {
-  const legacy = await stateClient.get(legacyBoardKey(roomId));
-  if (!legacy) return;
+async function migrateLegacyBoard(roomId: string, legacy: string) {
   const paths = JSON.parse(legacy) as unknown[];
   if (paths.length) await stateClient.rPush(boardKey(roomId), paths.map(p => JSON.stringify(p)));
   await stateClient.expire(boardKey(roomId), BOARD_TTL_SECONDS);
@@ -93,8 +91,15 @@ async function migrateLegacyBoard(roomId: string) {
 
 async function loadBoard(roomId: string): Promise<DrawingData[]> {
   if (!redisUp()) return [];
-  await migrateLegacyBoard(roomId);
-  const rows = await stateClient.lRange(boardKey(roomId), 0, -1);
+  // One round trip: the board plus any legacy board still waiting to be migrated (rare).
+  const [legacy, rows] = await stateClient.multi()
+    .get(legacyBoardKey(roomId))
+    .lRange(boardKey(roomId), 0, -1)
+    .exec() as unknown as [string | null, string[]];
+  if (legacy) {
+    await migrateLegacyBoard(roomId, legacy);
+    return loadBoard(roomId);
+  }
   return rows.map(row => JSON.parse(row) as DrawingData);
 }
 // Wait before announcing a leave, so a page refresh does not flash the user out of the list.
@@ -107,16 +112,19 @@ const roomSockets = (roomId: string) =>
   redisUp() ? io.in(roomId).fetchSockets() : io.in(roomId).local.fetchSockets();
 
 async function getRoomUsers(roomId: string): Promise<UserData[]> {
-  const sockets = await roomSockets(roomId);
-  if (!redisUp()) {
+  const [sockets, profiles] = await Promise.all([
+    roomSockets(roomId),
+    redisUp() ? stateClient.hGetAll(usersKey(roomId)) : null,
+  ]);
+  if (!profiles) {
     const byUser = new Map<string, UserData>();
     sockets.forEach(s => { if (s.data.profile) byUser.set(s.data.userId, s.data.profile); });
     return [...byUser.values()];
   }
-  const profiles = await stateClient.hGetAll(usersKey(roomId));
   const live = new Set(sockets.map(s => s.data.userId));
   const stale = Object.keys(profiles).filter(id => !live.has(id));
-  if (stale.length) await stateClient.hDel(usersKey(roomId), stale);
+  // Pruning is housekeeping; nobody waits on it.
+  if (stale.length) stateClient.hDel(usersKey(roomId), stale).catch(err => console.error('Error pruning users', err));
   return Object.entries(profiles)
     .filter(([id]) => live.has(id))
     .map(([, json]) => JSON.parse(json) as UserData);
@@ -130,21 +138,16 @@ async function broadcastUsers(roomId: string) {
   }
 }
 
+// shortcut: writes this socket's copy of the profile, so a second tab of the same user can
+// overwrite a rename made in the first until it rejoins; per-field HSET if that ever matters.
 async function updateProfile(socket: AppSocket, update: (user: UserData) => void) {
   const { roomId, userId, profile } = socket.data;
-  if (profile) update(profile);
-  if (!redisUp()) {
-    await broadcastUsers(roomId);
-    return;
-  }
-  try {
-    const json = await stateClient.hGet(usersKey(roomId), userId);
-    if (!json) return;
-    const user = JSON.parse(json) as UserData;
-    update(user);
-    await stateClient.hSet(usersKey(roomId), userId, JSON.stringify(user));
-  } catch (err) {
-    console.error('Error updating profile', err);
+  if (!profile) return;
+  update(profile);
+  if (redisUp()) {
+    // Not awaited: commands on one connection run in order, so the read in broadcastUsers sees it.
+    stateClient.hSet(usersKey(roomId), userId, JSON.stringify(profile))
+      .catch(err => console.error('Error updating profile', err));
   }
   await broadcastUsers(roomId);
 }
@@ -165,10 +168,17 @@ io.on('connection', (socket) => {
     socket.data.roomId = roomId;
     socket.join(roomId);
 
+    // Start the board read now so it overlaps the presence work below.
+    const board = loadBoard(roomId).catch(err => {
+      console.error('Error fetching state', err);
+      return null;
+    });
+
     try {
-      const prevJson = redisUp() ? await stateClient.hGet(usersKey(roomId), userId) : null;
-      const prev = prevJson ? JSON.parse(prevJson) as UserData : null;
-      const others = (await getRoomUsers(roomId)).filter(u => u.id !== userId);
+      // This socket is already in the room, so the user's previous profile (if any) is in the list.
+      const users = await getRoomUsers(roomId);
+      const prev = users.find(u => u.id === userId);
+      const others = users.filter(u => u.id !== userId);
       const user: UserData = {
         id: userId,
         name: join.name ?? prev?.name ?? `User ${Math.floor(Math.random() * 1000)}`,
@@ -177,22 +187,22 @@ io.on('connection', (socket) => {
         lastActive: Date.now(),
       };
       socket.data.profile = user;
-      if (redisUp()) {
-        await stateClient.hSet(usersKey(roomId), userId, JSON.stringify(user));
-        await stateClient.expire(usersKey(roomId), PRESENCE_TTL_SECONDS);
-      }
       socket.emit('client-ready', user);
+      io.to(roomId).emit('users-updated', [...others, user]);
+      if (redisUp()) {
+        stateClient.multi()
+          .hSet(usersKey(roomId), userId, JSON.stringify(user))
+          .expire(usersKey(roomId), PRESENCE_TTL_SECONDS)
+          .exec()
+          .catch(err => console.error('Error saving profile', err));
+      }
     } catch (err) {
       console.error('Error joining room', err);
     }
-    await broadcastUsers(roomId);
 
-    try {
-      // Always send, even empty: a client switching rooms must drop the previous board.
-      socket.emit('room-state', await loadBoard(roomId));
-    } catch (err) {
-      console.error('Error fetching state', err);
-    }
+    // Always send, even empty: a client switching rooms must drop the previous board.
+    const paths = await board;
+    if (paths) socket.emit('room-state', paths);
   });
 
   socket.on('cursor-move', (position: Point) => {
@@ -218,14 +228,20 @@ io.on('connection', (socket) => {
     const data = roomId ? parseDrawing(raw, userId) : null;
     if (!roomId || !data) return;
     delete data.point;
+    // Peers first (full path: covers missed deltas, redo, and carries the author); persistence after.
+    socket.to(roomId).emit('drawing', data);
+    if (!redisUp()) return;
     try {
-      if (redisUp()) {
-        if (await stateClient.lLen(boardKey(roomId)) >= MAX_PATHS_PER_BOARD) return;
-        await stateClient.rPush(boardKey(roomId), JSON.stringify(data));
-        await stateClient.expire(boardKey(roomId), BOARD_TTL_SECONDS);
+      const row = JSON.stringify(data);
+      const [length] = await stateClient.multi()
+        .rPush(boardKey(roomId), row)
+        .expire(boardKey(roomId), BOARD_TTL_SECONDS)
+        .exec() as unknown as [number, number];
+      // Over the cap: take this stroke back off the board and out of everyone's view.
+      if (length > MAX_PATHS_PER_BOARD) {
+        await stateClient.lRem(boardKey(roomId), -1, row);
+        io.to(roomId).emit('path-removed', data.id);
       }
-      // Full path to everyone else: covers missed deltas, redo, and carries the author.
-      socket.to(roomId).emit('drawing', data);
     } catch (err) {
       console.error('Error saving path', err);
     }
