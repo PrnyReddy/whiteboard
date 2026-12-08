@@ -1,5 +1,5 @@
 import { createServer } from 'http';
-import { Server } from 'socket.io';
+import { Server, Socket } from 'socket.io';
 import { createClient } from 'redis';
 import { createAdapter } from '@socket.io/redis-adapter';
 import dotenv from 'dotenv';
@@ -19,12 +19,14 @@ import { cleanName, isPoint, parseDrawing, parseJoin, pickColor } from './valida
 const httpServer = createServer((req, res) => {
   if (req.url === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('OK');
+    res.end(`OK redis=${stateClient.isReady ? 'up' : 'down'}`);
   } else {
     res.writeHead(404);
     res.end();
   }
 });
+
+type AppSocket = Socket<ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData>;
 
 const io = new Server<ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData>(httpServer, {
   cors: {
@@ -36,7 +38,27 @@ const io = new Server<ClientToServerEvents, ServerToClientEvents, InterServerEve
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 const pubClient = createClient({ url: REDIS_URL });
 const subClient = pubClient.duplicate();
-const stateClient = createClient({ url: REDIS_URL });
+// No offline queue: while disconnected, commands fail at once instead of hanging the handler.
+const stateClient = createClient({ url: REDIS_URL, disableOfflineQueue: true });
+// Without Redis the board still works live; only persistence and cross-instance presence are lost.
+const redisUp = () => stateClient.isReady;
+
+// Log Redis errors (an unhandled 'error' event is otherwise silent or fatal), at most once a minute per message.
+const lastLogged = new Map<string, number>();
+for (const [name, client] of [['pub', pubClient], ['sub', subClient], ['state', stateClient]] as const) {
+  client.on('error', (err: Error) => {
+    const key = `${name}:${err.message}`;
+    if (Date.now() - (lastLogged.get(key) ?? 0) < 60000) return;
+    lastLogged.set(key, Date.now());
+    console.error(`Redis ${name} client error:`, err.message);
+  });
+}
+// The Redis adapter publishes broadcasts without awaiting them; during an outage those rejections
+// must be logged, not crash the process.
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason instanceof Error ? `${reason.name} ${reason.message}` : reason);
+});
+console.log('Redis target:', REDIS_URL.replace(/\/\/[^@]*@/, '//***@'));
 
 Promise.all([
   pubClient.connect(),
@@ -70,6 +92,7 @@ async function migrateLegacyBoard(roomId: string) {
 }
 
 async function loadBoard(roomId: string): Promise<DrawingData[]> {
+  if (!redisUp()) return [];
   await migrateLegacyBoard(roomId);
   const rows = await stateClient.lRange(boardKey(roomId), 0, -1);
   return rows.map(row => JSON.parse(row) as DrawingData);
@@ -79,11 +102,18 @@ const LEAVE_GRACE_MS = 3000;
 // Refresh lastActive from cursor movement at most this often.
 const PRESENCE_REFRESH_MS = 15000;
 
+// With Redis down the adapter cannot reach other instances (requests time out), so ask only this one.
+const roomSockets = (roomId: string) =>
+  redisUp() ? io.in(roomId).fetchSockets() : io.in(roomId).local.fetchSockets();
+
 async function getRoomUsers(roomId: string): Promise<UserData[]> {
-  const [sockets, profiles] = await Promise.all([
-    io.in(roomId).fetchSockets(),
-    stateClient.hGetAll(usersKey(roomId)),
-  ]);
+  const sockets = await roomSockets(roomId);
+  if (!redisUp()) {
+    const byUser = new Map<string, UserData>();
+    sockets.forEach(s => { if (s.data.profile) byUser.set(s.data.userId, s.data.profile); });
+    return [...byUser.values()];
+  }
+  const profiles = await stateClient.hGetAll(usersKey(roomId));
   const live = new Set(sockets.map(s => s.data.userId));
   const stale = Object.keys(profiles).filter(id => !live.has(id));
   if (stale.length) await stateClient.hDel(usersKey(roomId), stale);
@@ -100,7 +130,13 @@ async function broadcastUsers(roomId: string) {
   }
 }
 
-async function updateProfile(roomId: string, userId: string, update: (user: UserData) => void) {
+async function updateProfile(socket: AppSocket, update: (user: UserData) => void) {
+  const { roomId, userId, profile } = socket.data;
+  if (profile) update(profile);
+  if (!redisUp()) {
+    await broadcastUsers(roomId);
+    return;
+  }
   try {
     const json = await stateClient.hGet(usersKey(roomId), userId);
     if (!json) return;
@@ -130,7 +166,7 @@ io.on('connection', (socket) => {
     socket.join(roomId);
 
     try {
-      const prevJson = await stateClient.hGet(usersKey(roomId), userId);
+      const prevJson = redisUp() ? await stateClient.hGet(usersKey(roomId), userId) : null;
       const prev = prevJson ? JSON.parse(prevJson) as UserData : null;
       const others = (await getRoomUsers(roomId)).filter(u => u.id !== userId);
       const user: UserData = {
@@ -140,8 +176,11 @@ io.on('connection', (socket) => {
         isDrawing: false,
         lastActive: Date.now(),
       };
-      await stateClient.hSet(usersKey(roomId), userId, JSON.stringify(user));
-      await stateClient.expire(usersKey(roomId), PRESENCE_TTL_SECONDS);
+      socket.data.profile = user;
+      if (redisUp()) {
+        await stateClient.hSet(usersKey(roomId), userId, JSON.stringify(user));
+        await stateClient.expire(usersKey(roomId), PRESENCE_TTL_SECONDS);
+      }
       socket.emit('client-ready', user);
     } catch (err) {
       console.error('Error joining room', err);
@@ -163,7 +202,7 @@ io.on('connection', (socket) => {
     const now = Date.now();
     if (now - (socket.data.lastSeen ?? 0) > PRESENCE_REFRESH_MS) {
       socket.data.lastSeen = now;
-      updateProfile(roomId, userId, u => { u.lastActive = now; });
+      updateProfile(socket, u => { u.lastActive = now; });
     }
   });
 
@@ -180,9 +219,11 @@ io.on('connection', (socket) => {
     if (!roomId || !data) return;
     delete data.point;
     try {
-      if (await stateClient.lLen(boardKey(roomId)) >= MAX_PATHS_PER_BOARD) return;
-      await stateClient.rPush(boardKey(roomId), JSON.stringify(data));
-      await stateClient.expire(boardKey(roomId), BOARD_TTL_SECONDS);
+      if (redisUp()) {
+        if (await stateClient.lLen(boardKey(roomId)) >= MAX_PATHS_PER_BOARD) return;
+        await stateClient.rPush(boardKey(roomId), JSON.stringify(data));
+        await stateClient.expire(boardKey(roomId), BOARD_TTL_SECONDS);
+      }
       // Full path to everyone else: covers missed deltas, redo, and carries the author.
       socket.to(roomId).emit('drawing', data);
     } catch (err) {
@@ -193,6 +234,12 @@ io.on('connection', (socket) => {
   socket.on('remove-path', async (pathId: string) => {
     const { roomId, userId } = socket.data;
     if (!roomId || typeof pathId !== 'string') return;
+    // shortcut: without Redis the author can't be checked, so the removal is relayed as-is;
+    // acceptable while nothing persists, fix REDIS_URL to get author-only removal back.
+    if (!redisUp()) {
+      socket.to(roomId).emit('path-removed', pathId);
+      return;
+    }
     try {
       const rows = await stateClient.lRange(boardKey(roomId), 0, -1);
       // Only the author may remove a path (undo is per user).
@@ -211,31 +258,29 @@ io.on('connection', (socket) => {
   socket.on('clear-board', async () => {
     const { roomId } = socket.data;
     if (!roomId) return;
+    socket.to(roomId).emit('board-cleared');
+    if (!redisUp()) return;
     try {
       await stateClient.del([boardKey(roomId), legacyBoardKey(roomId)]);
-      socket.to(roomId).emit('board-cleared');
     } catch (err) {
       console.error('Error clearing board', err);
     }
   });
 
   socket.on('start-drawing', () => {
-    const { roomId, userId } = socket.data;
-    if (!roomId) return;
-    updateProfile(roomId, userId, u => { u.isDrawing = true; u.lastActive = Date.now(); });
+    if (!socket.data.roomId) return;
+    updateProfile(socket, u => { u.isDrawing = true; u.lastActive = Date.now(); });
   });
 
   socket.on('stop-drawing', () => {
-    const { roomId, userId } = socket.data;
-    if (!roomId) return;
-    updateProfile(roomId, userId, u => { u.isDrawing = false; u.lastActive = Date.now(); });
+    if (!socket.data.roomId) return;
+    updateProfile(socket, u => { u.isDrawing = false; u.lastActive = Date.now(); });
   });
 
   socket.on('set-name', (rawName: string) => {
-    const { roomId, userId } = socket.data;
     const name = cleanName(rawName);
-    if (!roomId || !name) return;
-    updateProfile(roomId, userId, u => { u.name = name; });
+    if (!socket.data.roomId || !name) return;
+    updateProfile(socket, u => { u.name = name; });
   });
 
   socket.on('disconnect', () => {

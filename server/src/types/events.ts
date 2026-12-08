@@ -70,4 +70,6 @@ export interface SocketData {
   userId: string;
   roomId: string;
   lastSeen?: number;
+  /** This socket's copy of its user profile; the people list falls back to it when Redis is down. */
+  profile?: UserData;
 }
