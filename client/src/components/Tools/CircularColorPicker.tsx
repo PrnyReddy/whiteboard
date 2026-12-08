@@ -4,11 +4,9 @@ import React, { useState, useCallback, useEffect, useRef } from 'react';
 import styles from './CircularColorPicker.module.css';
 import { useStore } from '@/store/useStore';
 import { useClickOutside } from '@/hooks/useClickOutside';
-import { useSocket } from '@/hooks/useSocket';
 
 const CircularColorPicker: React.FC = () => {
   const { color, setColor } = useStore();
-  const { socket: socketRef } = useSocket();
   const [showPicker, setShowPicker] = useState(false);
   const containerRef = useClickOutside(() => setShowPicker(false));
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -18,8 +16,7 @@ const CircularColorPicker: React.FC = () => {
 
   const updateColor = useCallback((newColor: string) => {
     setColor(newColor);
-    socketRef?.emit('color-change', newColor);
-  }, [setColor, socketRef]);
+  }, [setColor]);
 
   const drawColorWheel = useCallback((canvas: HTMLCanvasElement, s = saturation, l = lightness) => {
     const ctx = canvas.getContext('2d');

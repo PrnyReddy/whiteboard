@@ -6,12 +6,29 @@ import { UserData } from '@/types';
 
 interface UsersListProps {
   users: UserData[];
+  currentUserId: string;
+  onRename: (name: string) => void;
 }
+
+const MAX_NAME_LENGTH = 32;
 
 const INACTIVE_THRESHOLD = 30 * 1000;
 
-const UsersList: React.FC<UsersListProps> = ({ users }) => {
+const UsersList: React.FC<UsersListProps> = ({ users, currentUserId, onRename }) => {
   const [now, setNow] = React.useState(Date.now());
+  const [editing, setEditing] = React.useState(false);
+  const [draft, setDraft] = React.useState('');
+
+  const startEditing = (name: string) => {
+    setDraft(name);
+    setEditing(true);
+  };
+
+  const commitName = () => {
+    const name = draft.replace(/\s+/g, ' ').trim();
+    if (name) onRename(name);
+    setEditing(false);
+  };
 
   React.useEffect(() => {
     const interval = setInterval(() => {
@@ -43,9 +60,33 @@ const UsersList: React.FC<UsersListProps> = ({ users }) => {
               className={styles.userColor}
               style={{ backgroundColor: user.color }}
             />
-            <span className={styles.userName}>
-              {user.name || `User ${user.id.slice(0, 4)}`}
-            </span>
+            {user.id === currentUserId && editing ? (
+              <input
+                className={styles.nameInput}
+                value={draft}
+                maxLength={MAX_NAME_LENGTH}
+                autoFocus
+                onFocus={e => e.target.select()}
+                aria-label="Your name"
+                onChange={e => setDraft(e.target.value)}
+                onBlur={commitName}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') commitName();
+                  if (e.key === 'Escape') setEditing(false);
+                }}
+              />
+            ) : user.id === currentUserId ? (
+              <button
+                type="button"
+                className={`${styles.userName} ${styles.selfName}`}
+                title="Click to rename"
+                onClick={() => startEditing(user.name)}
+              >
+                {user.name} (you)
+              </button>
+            ) : (
+              <span className={styles.userName}>{user.name}</span>
+            )}
             {user.isDrawing && (
               <span className={styles.drawingIndicator}>
                 ✏️

@@ -11,8 +11,10 @@ import {
   SocketData,
   DrawingData,
   UserData,
-  Point 
+  Point,
+  JoinPayload
 } from './types/events';
+import { cleanName, isPoint, parseJoin, pickColor } from './validate';
 
 const httpServer = createServer((req, res) => {
   if (req.url === '/healthz') {
@@ -47,120 +49,77 @@ Promise.all([
   console.error('Failed to connect to Redis', err);
 });
 
-const COLORS = [
-  '#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4',
-  '#FFEEAD', '#D4A5A5', '#9B59B6', '#3498DB',
-  '#E74C3C', '#2ECC71', '#F1C40F', '#1ABC9C'
-];
+// Presence: one profile per user in a Redis hash; who is online comes from live sockets.
+const usersKey = (roomId: string) => `room:${roomId}:users`;
+const PRESENCE_TTL_SECONDS = 24 * 60 * 60;
+// Wait before announcing a leave, so a page refresh does not flash the user out of the list.
+const LEAVE_GRACE_MS = 3000;
+// Refresh lastActive from cursor movement at most this often.
+const PRESENCE_REFRESH_MS = 15000;
 
-class ColorManager {
-  private usedColors: Set<string>;
+async function getRoomUsers(roomId: string): Promise<UserData[]> {
+  const [sockets, profiles] = await Promise.all([
+    io.in(roomId).fetchSockets(),
+    stateClient.hGetAll(usersKey(roomId)),
+  ]);
+  const live = new Set(sockets.map(s => s.data.userId));
+  const stale = Object.keys(profiles).filter(id => !live.has(id));
+  if (stale.length) await stateClient.hDel(usersKey(roomId), stale);
+  return Object.entries(profiles)
+    .filter(([id]) => live.has(id))
+    .map(([, json]) => JSON.parse(json) as UserData);
+}
 
-  constructor() {
-    this.usedColors = new Set();
-  }
-
-  getNextColor(): string {
-    const availableColor = COLORS.find(color => !this.usedColors.has(color));
-    if (availableColor) {
-      this.usedColors.add(availableColor);
-      return availableColor;
-    }
-    return '#' + Math.floor(Math.random()*16777215).toString(16).padStart(6, '0');
-  }
-
-  releaseColor(color: string) {
-    this.usedColors.delete(color);
+async function broadcastUsers(roomId: string) {
+  try {
+    io.to(roomId).emit('users-updated', await getRoomUsers(roomId));
+  } catch (err) {
+    console.error('Error broadcasting users', err);
   }
 }
 
-class UserManager {
-  private users: Map<string, UserData>;
-  private disconnectTimers: Map<string, NodeJS.Timeout>;
-  private colorManager: ColorManager;
-
-  constructor() {
-    this.users = new Map();
-    this.disconnectTimers = new Map();
-    this.colorManager = new ColorManager();
+async function updateProfile(roomId: string, userId: string, update: (user: UserData) => void) {
+  try {
+    const json = await stateClient.hGet(usersKey(roomId), userId);
+    if (!json) return;
+    const user = JSON.parse(json) as UserData;
+    update(user);
+    await stateClient.hSet(usersKey(roomId), userId, JSON.stringify(user));
+  } catch (err) {
+    console.error('Error updating profile', err);
   }
-
-  addUser(socketId: string): UserData {
-    const color = this.colorManager.getNextColor();
-    const userData: UserData = {
-      id: socketId,
-      color,
-      name: `User ${Math.floor(Math.random() * 1000)}`,
-      isDrawing: false,
-      lastActive: Date.now()
-    };
-    this.users.set(socketId, userData);
-    return userData;
-  }
-
-  updateUser(socketId: string, updateFn: (user: UserData) => void): void {
-    const user = this.users.get(socketId);
-    if (user) {
-      updateFn(user);
-      this.users.set(socketId, user);
-    }
-  }
-
-  handleDisconnect(socketId: string, onRemove: (user: UserData) => void): void {
-    if (this.disconnectTimers.has(socketId)) {
-      clearTimeout(this.disconnectTimers.get(socketId));
-    }
-    const timer = setTimeout(() => {
-      const user = this.users.get(socketId);
-      if (user) {
-        this.colorManager.releaseColor(user.color);
-        this.users.delete(socketId);
-        onRemove(user);
-      }
-    }, 5000); 
-    this.disconnectTimers.set(socketId, timer);
-  }
-
-  getUser(socketId: string): UserData | undefined {
-    return this.users.get(socketId);
-  }
-
-  getUsersInRoom(roomId: string): UserData[] {
-    return Array.from(this.users.values()).filter(u => u.roomId === roomId);
-  }
-
-  cleanup(timeout: number, onRemove: (user: UserData) => void): void {
-    const now = Date.now();
-    this.users.forEach((user, id) => {
-      if (now - (user.lastActive || 0) > timeout) {
-        this.colorManager.releaseColor(user.color);
-        this.users.delete(id);
-        onRemove(user);
-      }
-    });
-  }
+  await broadcastUsers(roomId);
 }
-
-const userManager = new UserManager();
 
 io.on('connection', (socket) => {
   console.log('Client connected:', socket.id);
 
-  socket.on('join-room', async (roomId: string) => {
-    socket.join(roomId);
+  socket.on('join-room', async (payload: JoinPayload) => {
+    const join = parseJoin(payload);
+    if (!join) return;
+    const { roomId, userId } = join;
+    socket.data.userId = userId;
     socket.data.roomId = roomId;
+    socket.join(roomId);
 
-    let userData = userManager.getUser(socket.id);
-    if (!userData) {
-      userData = userManager.addUser(socket.id);
+    try {
+      const prevJson = await stateClient.hGet(usersKey(roomId), userId);
+      const prev = prevJson ? JSON.parse(prevJson) as UserData : null;
+      const others = (await getRoomUsers(roomId)).filter(u => u.id !== userId);
+      const user: UserData = {
+        id: userId,
+        name: join.name ?? prev?.name ?? `User ${Math.floor(Math.random() * 1000)}`,
+        color: pickColor(new Set(others.map(u => u.color.toLowerCase())), prev?.color, join.color),
+        isDrawing: false,
+        lastActive: Date.now(),
+      };
+      await stateClient.hSet(usersKey(roomId), userId, JSON.stringify(user));
+      await stateClient.expire(usersKey(roomId), PRESENCE_TTL_SECONDS);
+      socket.emit('client-ready', user);
+    } catch (err) {
+      console.error('Error joining room', err);
     }
-    userManager.updateUser(socket.id, u => {
-      u.roomId = roomId;
-    });
-
-    socket.emit('client-ready', userData);
-    socket.to(roomId).emit('user-joined', userData);
-    io.to(roomId).emit('users-updated', userManager.getUsersInRoom(roomId));
+    await broadcastUsers(roomId);
 
     try {
       const stateStr = await stateClient.get(`room:${roomId}:state`);
@@ -173,24 +132,20 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('activity', () => {
-    userManager.updateUser(socket.id, u => { u.lastActive = Date.now(); });
-  });
-
   socket.on('cursor-move', (position: Point) => {
-    const roomId = socket.data.roomId;
-    if (!roomId) return;
-    userManager.updateUser(socket.id, u => { 
-      u.cursorPosition = position; 
-      u.lastActive = Date.now();
-    });
-    socket.to(roomId).emit('cursor-updated', { userId: socket.id, position });
+    const { roomId, userId } = socket.data;
+    if (!roomId || !isPoint(position)) return;
+    socket.to(roomId).emit('cursor-updated', { userId, position });
+    const now = Date.now();
+    if (now - (socket.data.lastSeen ?? 0) > PRESENCE_REFRESH_MS) {
+      socket.data.lastSeen = now;
+      updateProfile(roomId, userId, u => { u.lastActive = now; });
+    }
   });
 
   socket.on('draw', (data: DrawingData) => {
     const roomId = socket.data.roomId;
     if (!roomId) return;
-    userManager.updateUser(socket.id, u => { u.lastActive = Date.now(); });
     socket.to(roomId).emit('drawing', data);
   });
 
@@ -208,57 +163,30 @@ io.on('connection', (socket) => {
   });
 
   socket.on('start-drawing', () => {
-    const roomId = socket.data.roomId;
+    const { roomId, userId } = socket.data;
     if (!roomId) return;
-    userManager.updateUser(socket.id, u => { u.isDrawing = true; });
-    socket.to(roomId).emit('user-started-drawing', socket.id);
-    io.to(roomId).emit('users-updated', userManager.getUsersInRoom(roomId));
+    updateProfile(roomId, userId, u => { u.isDrawing = true; u.lastActive = Date.now(); });
   });
 
   socket.on('stop-drawing', () => {
-    const roomId = socket.data.roomId;
+    const { roomId, userId } = socket.data;
     if (!roomId) return;
-    userManager.updateUser(socket.id, u => { u.isDrawing = false; });
-    socket.to(roomId).emit('user-stopped-drawing', socket.id);
-    io.to(roomId).emit('users-updated', userManager.getUsersInRoom(roomId));
+    updateProfile(roomId, userId, u => { u.isDrawing = false; u.lastActive = Date.now(); });
   });
 
-  socket.on('set-name', (name: string) => {
-    const roomId = socket.data.roomId;
-    if (!roomId) return;
-    userManager.updateUser(socket.id, u => { u.name = name; });
-    io.to(roomId).emit('users-updated', userManager.getUsersInRoom(roomId));
-  });
-
-  socket.on('color-change', (color: string) => {
-    const roomId = socket.data.roomId;
-    if (!roomId) return;
-    userManager.updateUser(socket.id, u => { u.color = color; });
-    io.to(roomId).emit('users-updated', userManager.getUsersInRoom(roomId));
+  socket.on('set-name', (rawName: string) => {
+    const { roomId, userId } = socket.data;
+    const name = cleanName(rawName);
+    if (!roomId || !name) return;
+    updateProfile(roomId, userId, u => { u.name = name; });
   });
 
   socket.on('disconnect', () => {
     console.log('Client disconnected:', socket.id);
-    userManager.handleDisconnect(socket.id, (user) => {
-      if (user.roomId) {
-        io.to(user.roomId).emit('user-left', user.id);
-        io.to(user.roomId).emit('users-updated', userManager.getUsersInRoom(user.roomId));
-      }
-    });
+    const { roomId } = socket.data;
+    if (roomId) setTimeout(() => broadcastUsers(roomId), LEAVE_GRACE_MS);
   });
 });
-
-const CLEANUP_INTERVAL = 60000;
-const INACTIVE_TIMEOUT = 5 * 60 * 1000;
-
-setInterval(() => {
-  userManager.cleanup(INACTIVE_TIMEOUT, (user) => {
-    if (user.roomId) {
-      io.to(user.roomId).emit('user-left', user.id);
-      io.to(user.roomId).emit('users-updated', userManager.getUsersInRoom(user.roomId));
-    }
-  });
-}, CLEANUP_INTERVAL);
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 httpServer.listen(PORT, '0.0.0.0', () => {

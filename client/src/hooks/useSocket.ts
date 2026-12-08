@@ -6,8 +6,11 @@ import {
   ClientToServerEvents, 
   ServerToClientEvents 
 } from '@/types';
+import { getIdentity, saveIdentity } from '@/lib/identity';
 
 const SOCKET_URL = process.env.NEXT_PUBLIC_SOCKET_URL || 'http://localhost:3001';
+
+const emitJoin = (roomId: string) => globalSocket.emit('join-room', { roomId, ...getIdentity() });
 
 export const globalSocket: Socket<ServerToClientEvents, ClientToServerEvents> = io(SOCKET_URL, {
   transports: ['websocket'],
@@ -25,22 +28,21 @@ export const useSocket = () => {
   useEffect(() => {
     const handleConnect = () => {
       console.log('Connected to server with ID:', globalSocket.id);
-      globalSocket.emit('client-ready');
       if (currentRoomId) {
-        globalSocket.emit('join-room', currentRoomId);
+        emitJoin(currentRoomId);
       }
     };
 
     const handleReconnect = () => {
       console.log('Reconnected, requesting latest state');
-      globalSocket.emit('client-ready');
       if (currentRoomId) {
-        globalSocket.emit('join-room', currentRoomId);
+        emitJoin(currentRoomId);
       }
     };
 
     const handleClientReady = (userData: UserData) => {
       console.log('Received initial user data:', userData);
+      saveIdentity(userData);
       setUserColor(userData.color);
       setUsers(prevUsers => {
         const newUsers = prevUsers.filter(u => u.id !== userData.id);
@@ -53,28 +55,14 @@ export const useSocket = () => {
       setUsers(updatedUsers);
     };
 
-    const handleUserJoin = (userData: UserData) => {
-      console.log('User joined:', userData.name);
-      setUsers(prevUsers => {
-        const filteredUsers = prevUsers.filter(u => u.id !== userData.id);
-        return [...filteredUsers, userData];
-      });
-    };
-
-    const handleUserLeave = (userId: string) => {
-      console.log('User left:', userId);
-      setUsers(prevUsers => prevUsers.filter(user => user.id !== userId));
-    };
-
     const handleError = (error: Error) => {
       console.error('Socket error:', error);
     };
 
     // If already connected when hook mounts, trigger client-ready manually
     if (globalSocket.connected) {
-      globalSocket.emit('client-ready');
       if (currentRoomId) {
-        globalSocket.emit('join-room', currentRoomId);
+        emitJoin(currentRoomId);
       }
     }
 
@@ -82,8 +70,6 @@ export const useSocket = () => {
     globalSocket.io.on('reconnect', handleReconnect);
     globalSocket.on('client-ready', handleClientReady);
     globalSocket.on('users-updated', handleUsersUpdate);
-    globalSocket.on('user-joined', handleUserJoin);
-    globalSocket.on('user-left', handleUserLeave);
     globalSocket.on('connect_error', handleError);
 
     return () => {
@@ -91,8 +77,6 @@ export const useSocket = () => {
       globalSocket.io.off('reconnect', handleReconnect);
       globalSocket.off('client-ready', handleClientReady);
       globalSocket.off('users-updated', handleUsersUpdate);
-      globalSocket.off('user-joined', handleUserJoin);
-      globalSocket.off('user-left', handleUserLeave);
       globalSocket.off('connect_error', handleError);
     };
   }, [currentRoomId]);
@@ -100,7 +84,7 @@ export const useSocket = () => {
   const joinRoom = useCallback((roomId: string) => {
     setCurrentRoomId(roomId);
     if (globalSocket.connected) {
-      globalSocket.emit('join-room', roomId);
+      emitJoin(roomId);
     }
   }, []);
 
@@ -133,6 +117,7 @@ export const useSocket = () => {
   }, []);
 
   const setName = useCallback((name: string) => {
+    saveIdentity({ name });
     globalSocket.emit('set-name', name);
   }, []);
 
@@ -142,10 +127,6 @@ export const useSocket = () => {
 
   const stopDrawing = useCallback(() => {
     globalSocket.emit('stop-drawing');
-  }, []);
-
-  const updateActivity = useCallback(() => {
-    globalSocket.emit('activity');
   }, []);
 
   const setupSocket = useCallback(() => {}, []);
@@ -162,7 +143,6 @@ export const useSocket = () => {
     setName,
     startDrawing,
     stopDrawing,
-    updateActivity,
     socket: globalSocket
   };
 };

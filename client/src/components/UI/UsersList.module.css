@@ -67,6 +67,28 @@
   text-overflow: ellipsis;
 }
 
+.selfName {
+  background: none;
+  border: none;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  cursor: text;
+}
+
+.selfName:hover {
+  text-decoration: underline dotted;
+}
+
+.nameInput {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  padding: 2px 4px;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+}
+
 .drawingIndicator {
   margin-left: 4px;
   font-size: 12px;

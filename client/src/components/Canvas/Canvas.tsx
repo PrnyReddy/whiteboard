@@ -6,6 +6,7 @@ import styles from './Canvas.module.css';
 import { useStore } from '@/store/useStore';
 import UsersList from '../UI/UsersList';
 import throttle from 'lodash/throttle';
+import { getUserId } from '@/lib/identity';
 
 interface CanvasProps {
   width?: number;
@@ -45,9 +46,11 @@ const Canvas: React.FC<CanvasProps> = ({
     users,
     startDrawing: notifyStartDrawing,
     stopDrawing: notifyStopDrawing,
-    updateActivity,
+    setName,
     socket: socketRef 
   } = useSocket();
+  // Canvas renders client-side only (after the room is joined), so localStorage is available.
+  const [myUserId] = useState(getUserId);
 
   useEffect(() => {
     if (userColor) {
@@ -215,7 +218,6 @@ const Canvas: React.FC<CanvasProps> = ({
     e.stopPropagation();
     isDrawing.current = true;
     notifyStartDrawing();
-    updateActivity();
     const canvas = canvasRef.current;
     if (!canvas) return;
   
@@ -226,11 +228,11 @@ const Canvas: React.FC<CanvasProps> = ({
     const point = { x, y };
     startPoint.current = point;
     startPath(point);
-  }, [startPath, notifyStartDrawing, updateActivity]);
+  }, [startPath, notifyStartDrawing]);
 
   useEffect(() => {
     const handleCursorUpdate = ({ userId, position }: { userId: string, position: Point }) => {
-      if (userId !== socketRef?.id) {
+      if (userId !== myUserId) {
         const el = cursorRefs.current[userId];
         if (el) {
           el.style.transform = `translate(${position.x}px, ${position.y}px)`;
@@ -241,7 +243,7 @@ const Canvas: React.FC<CanvasProps> = ({
     return () => {
       socketRef?.off('cursor-updated', handleCursorUpdate);
     };
-  }, [socketRef]);
+  }, [socketRef, myUserId]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const throttledEmitCursor = useCallback(
@@ -252,7 +254,6 @@ const Canvas: React.FC<CanvasProps> = ({
   );
 
   const handleMouseMove = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    updateActivity();
     e.preventDefault();
     e.stopPropagation();
   
@@ -296,7 +297,7 @@ const Canvas: React.FC<CanvasProps> = ({
         tool: currentPath.tool
       });
     }
-  }, [tool, currentPath, addPoint, updateShape, draw, emitDrawing, throttledEmitCursor, updateActivity]);
+  }, [tool, currentPath, addPoint, updateShape, draw, emitDrawing, throttledEmitCursor]);
 
   const handleMouseUp = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
@@ -320,8 +321,8 @@ const Canvas: React.FC<CanvasProps> = ({
 
   return (
     <div className={styles.canvasContainer}>
-      <UsersList users={users} />
-      {users.filter(u => u.id !== socketRef?.id).map((user) => (
+      <UsersList users={users} currentUserId={myUserId} onRename={setName} />
+      {users.filter(u => u.id !== myUserId).map((user) => (
         <div 
           key={user.id} 
           ref={el => { cursorRefs.current[user.id] = el; }} 
