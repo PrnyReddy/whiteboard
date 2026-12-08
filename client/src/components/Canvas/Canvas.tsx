@@ -1,12 +1,14 @@
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import { UserCursor } from '../UI/UserCursor';
 import { useSocket } from '@/hooks/useSocket';
-import { DrawingData, Point, DrawingTool, Path, SHAPE_TOOLS } from '@/types';
+import { DrawingData, Point, DrawingTool, Path, SHAPE_TOOLS, UserData } from '@/types';
 import styles from './Canvas.module.css';
 import { useStore } from '@/store/useStore';
 import UsersList from '../UI/UsersList';
 import throttle from 'lodash/throttle';
 import { getUserId } from '@/lib/identity';
+import { findPathAt } from '@/lib/hitTest';
+import { textOn } from '@/lib/color';
 
 interface CanvasProps {
   width?: number;
@@ -22,6 +24,10 @@ const Canvas: React.FC<CanvasProps> = ({
   const isDrawing = useRef(false);
   const startPoint = useRef<Point | null>(null);
   const cursorRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  // Stroke under the pointer (only strokes with a known author) and where to show its tag.
+  const [hover, setHover] = useState<{ path: Path; x: number; y: number } | null>(null);
+  // Everyone seen this session, so strokes by people who left still show a name.
+  const knownUsers = useRef(new Map<string, UserData>());
 
   const { 
     tool,
@@ -51,6 +57,24 @@ const Canvas: React.FC<CanvasProps> = ({
     setName,
     socket: socketRef 
   } = useSocket();
+  useEffect(() => {
+    users.forEach(u => knownUsers.current.set(u.id, u));
+  }, [users]);
+
+  // Drop the tag if its stroke was undone or the board cleared.
+  useEffect(() => {
+    if (hover && !paths.some(p => p.id === hover.path.id)) setHover(null);
+  }, [paths, hover]);
+
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const updateHover = useCallback(
+    throttle((position: Point) => {
+      const path = findPathAt(useStore.getState().paths, position);
+      setHover(path?.userId ? { path, x: position.x, y: position.y } : null);
+    }, 50),
+    []
+  );
+
   // Canvas renders client-side only (after the room is joined), so localStorage is available.
   const [myUserId] = useState(getUserId);
 
@@ -131,6 +155,26 @@ const Canvas: React.FC<CanvasProps> = ({
     context.clearRect(0, 0, canvas.width, canvas.height);
 
     paths.forEach(path => {
+      if (path.id === hover?.path.id) {
+        // Halo in the author's user color, drawn under the stroke itself.
+        context.save();
+        context.globalAlpha = 0.3;
+        context.globalCompositeOperation = 'source-over';
+        const haloColor = knownUsers.current.get(path.userId ?? '')?.color ?? '#737373';
+        const haloSize = path.size + 10;
+        if (path.shapeData) {
+          const { startPoint, endPoint } = path.shapeData;
+          drawShape(context, startPoint, endPoint, path.tool, haloColor, haloSize, 'stroke');
+        } else if (path.points.length > 0) {
+          context.beginPath();
+          context.strokeStyle = haloColor;
+          context.lineWidth = haloSize;
+          context.moveTo(path.points[0].x, path.points[0].y);
+          path.points.slice(1).forEach(point => context.lineTo(point.x, point.y));
+          context.stroke();
+        }
+        context.restore();
+      }
       context.beginPath();
       if (path.tool === 'eraser') {
         context.globalCompositeOperation = 'destination-out';
@@ -172,7 +216,7 @@ const Canvas: React.FC<CanvasProps> = ({
         context.stroke();
       }
     }
-  }, [paths, currentPath, drawShape]);
+  }, [paths, currentPath, drawShape, hover]);
 
   const handleRemoteDrawing = useCallback((data: DrawingData) => {
     if (data.point) {
@@ -237,6 +281,8 @@ const Canvas: React.FC<CanvasProps> = ({
     e.preventDefault();
     e.stopPropagation();
     isDrawing.current = true;
+    updateHover.cancel();
+    setHover(null);
     notifyStartDrawing();
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -248,7 +294,7 @@ const Canvas: React.FC<CanvasProps> = ({
     const point = { x, y };
     startPoint.current = point;
     startPath(point);
-  }, [startPath, notifyStartDrawing]);
+  }, [startPath, notifyStartDrawing, updateHover]);
 
   useEffect(() => {
     const handleCursorUpdate = ({ userId, position }: { userId: string, position: Point }) => {
@@ -291,6 +337,7 @@ const Canvas: React.FC<CanvasProps> = ({
     };
 
     throttledEmitCursor(position);
+    if (!isDrawing.current) updateHover(position);
 
     if (!isDrawing.current || !currentPath || !startPoint.current) return;
 
@@ -321,7 +368,7 @@ const Canvas: React.FC<CanvasProps> = ({
         tool: currentPath.tool
       });
     }
-  }, [tool, currentPath, addPoint, updateShape, draw, emitDrawing, throttledEmitCursor]);
+  }, [tool, currentPath, addPoint, updateShape, draw, emitDrawing, throttledEmitCursor, updateHover]);
 
   const handleMouseUp = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
@@ -362,11 +409,26 @@ const Canvas: React.FC<CanvasProps> = ({
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={(e) => {
+          updateHover.cancel();
+          setHover(null);
           if (isDrawing.current) {
             handleMouseUp(e);
           }
         }}
       />
+      {hover && (() => {
+        const author = knownUsers.current.get(hover.path.userId ?? '');
+        const isMine = hover.path.userId === myUserId;
+        const color = author?.color ?? '#737373';
+        return (
+          <div
+            className={styles.authorTag}
+            style={{ left: hover.x + 14, top: hover.y + 14, backgroundColor: color, color: textOn(color) }}
+          >
+            {isMine ? 'You' : author?.name ?? 'Someone who left'}
+          </div>
+        );
+      })()}
     </div>
   );
 };

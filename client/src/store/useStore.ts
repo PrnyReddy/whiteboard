@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { uuid } from '@/lib/identity';
+import { getUserId, uuid } from '@/lib/identity';
 import { DrawingState, DrawingTool, Path, Point, SHAPE_TOOLS, ShapeStyle } from '../types';
 
 interface DrawingStore extends DrawingState {
@@ -48,12 +48,15 @@ export const useStore = create<DrawingStore>((set, get) => ({
   startPath: (point?: Point) => {
     const { tool, color, size, shapeStyle } = get();
     const id = uuid();
+    // The server stamps the author too; stamping locally lets hover show "You" on my own strokes.
+    const userId = getUserId();
     const startPoint = point || { x: 0, y: 0 };
 
     if (SHAPE_TOOLS.includes(tool)) {
       set({
         currentPath: {
           id,
+          userId,
           tool,
           points: [],
           color,
@@ -70,6 +73,7 @@ export const useStore = create<DrawingStore>((set, get) => ({
       set({
         currentPath: {
           id,
+          userId,
           tool,
           points: point ? [point] : [],
           color,
