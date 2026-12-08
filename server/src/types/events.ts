@@ -3,7 +3,7 @@ export type Point = {
   y: number;
 };
 
-export type DrawingTool = 'pen' | 'eraser' | 'rectangle' | 'circle';
+export type DrawingTool = 'pen' | 'eraser' | 'rectangle' | 'circle' | 'line' | 'arrow';
 export type ShapeStyle = 'stroke' | 'fill';
 
 export interface ShapeData {

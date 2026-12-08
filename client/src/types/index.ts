@@ -3,8 +3,13 @@ export type Point = {
   y: number;
 };
 
-export type DrawingTool = 'pen' | 'eraser' | 'rectangle' | 'circle';
+export type DrawingTool = 'pen' | 'eraser' | 'rectangle' | 'circle' | 'line' | 'arrow';
 export type ShapeStyle = 'stroke' | 'fill';
+
+/** Tools drawn by dragging from a start point to an end point. */
+export const SHAPE_TOOLS: DrawingTool[] = ['rectangle', 'circle', 'line', 'arrow'];
+/** Shapes with an inside that can be filled. */
+export const FILLABLE_TOOLS: DrawingTool[] = ['rectangle', 'circle'];
 
 export interface ShapeData {
   startPoint: Point;

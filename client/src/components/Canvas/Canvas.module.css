@@ -1,10 +1,11 @@
+/* Dot-grid paper. The canvas is transparent so the eraser reveals the paper, not white. */
 .canvasContainer {
-  position: relative;
+  position: fixed;
+  inset: 0;
   touch-action: none;
-  background: #ffffff;
-  box-shadow: 0 0 10px rgba(0,0,0,0.1);
-  width: 100%;
-  height: 100%;
+  background-color: var(--bg);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
 }
 
 .canvas {
@@ -12,5 +13,5 @@
   top: 0;
   left: 0;
   touch-action: none;
-  background-color: #ffffff;
+  cursor: crosshair;
 }

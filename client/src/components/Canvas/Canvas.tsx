@@ -1,7 +1,7 @@
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import { UserCursor } from '../UI/UserCursor';
 import { useSocket } from '@/hooks/useSocket';
-import { DrawingData, Point, DrawingTool, Path } from '@/types';
+import { DrawingData, Point, DrawingTool, Path, SHAPE_TOOLS } from '@/types';
 import styles from './Canvas.module.css';
 import { useStore } from '@/store/useStore';
 import UsersList from '../UI/UsersList';
@@ -103,6 +103,21 @@ const Canvas: React.FC<CanvasProps> = ({
       } else {
         context.stroke();
       }
+    } else if (tool === 'line' || tool === 'arrow') {
+      context.moveTo(startPoint.x, startPoint.y);
+      context.lineTo(endPoint.x, endPoint.y);
+      if (tool === 'arrow') {
+        const angle = Math.atan2(endPoint.y - startPoint.y, endPoint.x - startPoint.x);
+        const head = Math.max(10, size * 3);
+        for (const side of [-1, 1]) {
+          context.moveTo(endPoint.x, endPoint.y);
+          context.lineTo(
+            endPoint.x - head * Math.cos(angle + side * Math.PI / 7),
+            endPoint.y - head * Math.sin(angle + side * Math.PI / 7)
+          );
+        }
+      }
+      context.stroke();
     }
   }, []);
 
@@ -196,10 +211,6 @@ const Canvas: React.FC<CanvasProps> = ({
   }, [subscribeToDrawing, subscribeToRoomState, handleRemoteDrawing, setRemotePaths]);
 
   useEffect(() => {
-    draw();
-  }, [draw]);
-
-  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
@@ -212,6 +223,11 @@ const Canvas: React.FC<CanvasProps> = ({
     context.lineJoin = 'round';    
     contextRef.current = context;
   }, [width, height, clientWidth, clientHeight]);
+
+  // Declared after the resize effect: resizing clears the canvas, so repaint after it.
+  useEffect(() => {
+    draw();
+  }, [draw, clientWidth, clientHeight]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
@@ -270,7 +286,7 @@ const Canvas: React.FC<CanvasProps> = ({
 
     if (!isDrawing.current || !currentPath || !startPoint.current) return;
 
-    if (tool === 'rectangle' || tool === 'circle') {
+    if (SHAPE_TOOLS.includes(tool)) {
       updateShape(position);
       draw();
       emitDrawing({
@@ -328,10 +344,7 @@ const Canvas: React.FC<CanvasProps> = ({
           ref={el => { cursorRefs.current[user.id] = el; }} 
           style={{ position: 'absolute', top: 0, left: 0, pointerEvents: 'none', zIndex: 50, transition: 'transform 0.05s linear' }}
         >
-          <UserCursor 
-            user={user}
-            position={{x:0, y:0}}
-          />
+          <UserCursor user={user} />
         </div>
       ))}
       <canvas

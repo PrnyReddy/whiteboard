@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { DrawingState, DrawingTool, Path, Point, ShapeStyle } from '../types';
+import { DrawingState, DrawingTool, Path, Point, SHAPE_TOOLS, ShapeStyle } from '../types';
 
 interface DrawingStore extends DrawingState {
   currentPath: Path | null;
@@ -25,7 +25,7 @@ interface DrawingStore extends DrawingState {
 export const useStore = create<DrawingStore>((set, get) => ({
   tool: 'pen',
   color: '#000000',
-  size: 5,
+  size: 4,
   paths: [],
   currentPath: null,
   history: [],
@@ -45,7 +45,7 @@ export const useStore = create<DrawingStore>((set, get) => ({
     const id = Date.now().toString();
     const startPoint = point || { x: 0, y: 0 };
 
-    if (tool === 'rectangle' || tool === 'circle') {
+    if (SHAPE_TOOLS.includes(tool)) {
       set({
         currentPath: {
           id,
