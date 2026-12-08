@@ -4,9 +4,10 @@ import React from 'react';
 import styles from './Toolbar.module.css';
 import ColorWheel from './ColorWheel';
 import { useStore } from '@/store/useStore';
+import { boardActions } from '@/hooks/useSocket';
 import { DrawingTool, FILLABLE_TOOLS, ShapeStyle } from '@/types';
 import {
-  ArrowIcon, CircleIcon, EraserIcon, LineIcon, PenIcon, PlusIcon, RectangleIcon, RedoIcon, UndoIcon,
+  ArrowIcon, CircleIcon, EraserIcon, LineIcon, PenIcon, PlusIcon, RectangleIcon, RedoIcon, TrashIcon, UndoIcon,
 } from '@/components/UI/Icons';
 
 const tools: { name: DrawingTool; label: string; Icon: typeof PenIcon }[] = [
@@ -33,10 +34,26 @@ const Toolbar = () => {
     tool, setTool,
     color, setColor,
     size, setSize,
-    history, redoStack,
+    paths, undoStack, redoStack,
     shapeStyle, setShapeStyle,
-    undo, redo,
+    undo, redo, clearCanvas,
   } = useStore();
+
+  const handleUndo = React.useCallback(() => {
+    const path = undo();
+    if (path) boardActions.removePath(path.id);
+  }, [undo]);
+
+  const handleRedo = React.useCallback(() => {
+    const path = redo();
+    if (path) boardActions.savePath(path);
+  }, [redo]);
+
+  const handleClear = () => {
+    if (!window.confirm('Clear the board for everyone in this room?')) return;
+    clearCanvas();
+    boardActions.clearBoard();
+  };
   const [wheelOpen, setWheelOpen] = React.useState(false);
 
   React.useEffect(() => {
@@ -45,16 +62,16 @@ const Toolbar = () => {
       const key = e.key.toLowerCase();
       if (key === 'z') {
         e.preventDefault();
-        if (e.shiftKey) redo();
-        else undo();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
       } else if (key === 'y') {
         e.preventDefault();
-        redo();
+        handleRedo();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [undo, redo]);
+  }, [handleUndo, handleRedo]);
 
   const isEraser = tool === 'eraser';
   const isCustomColor = !swatches.includes(color.toLowerCase());
@@ -82,8 +99,8 @@ const Toolbar = () => {
           <button
             type="button"
             className={styles.button}
-            onClick={undo}
-            disabled={history.length === 0}
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
             title="Undo (Ctrl+Z)"
             aria-label="Undo"
           >
@@ -92,12 +109,22 @@ const Toolbar = () => {
           <button
             type="button"
             className={styles.button}
-            onClick={redo}
+            onClick={handleRedo}
             disabled={redoStack.length === 0}
             title="Redo (Ctrl+Shift+Z)"
             aria-label="Redo"
           >
             <RedoIcon />
+          </button>
+          <button
+            type="button"
+            className={styles.button}
+            onClick={handleClear}
+            disabled={paths.length === 0}
+            title="Clear board"
+            aria-label="Clear board"
+          >
+            <TrashIcon />
           </button>
         </div>
       </div>

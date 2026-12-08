@@ -1,10 +1,12 @@
 import { create } from 'zustand';
+import { uuid } from '@/lib/identity';
 import { DrawingState, DrawingTool, Path, Point, SHAPE_TOOLS, ShapeStyle } from '../types';
 
 interface DrawingStore extends DrawingState {
   currentPath: Path | null;
-  history: Path[][];
-  redoStack: Path[][];
+  /** Ids of paths I drew, oldest first; undo only ever removes my own strokes. */
+  undoStack: string[];
+  redoStack: Path[];
   shapeInProgress: boolean;
   setTool: (tool: DrawingTool) => void;
   setColor: (color: string) => void;
@@ -15,8 +17,11 @@ interface DrawingStore extends DrawingState {
   updateShape: (endPoint: Point) => void;
   endPath: () => void;
   clearCanvas: () => void;
-  undo: () => void;
-  redo: () => void;
+  /** Removes my latest stroke and returns it, so the caller can sync it. */
+  undo: () => Path | null;
+  /** Restores my last undone stroke and returns it. */
+  redo: () => Path | null;
+  removePath: (id: string) => void;
   setRemotePath: (path: Path) => void;
   appendRemotePoint: (id: string, point: Point) => void;
   setRemotePaths: (paths: Path[]) => void;
@@ -28,7 +33,7 @@ export const useStore = create<DrawingStore>((set, get) => ({
   size: 4,
   paths: [],
   currentPath: null,
-  history: [],
+  undoStack: [],
   redoStack: [],
   shapeInProgress: false,
   shapeStyle: 'stroke',
@@ -42,7 +47,7 @@ export const useStore = create<DrawingStore>((set, get) => ({
   
   startPath: (point?: Point) => {
     const { tool, color, size, shapeStyle } = get();
-    const id = Date.now().toString();
+    const id = uuid();
     const startPoint = point || { x: 0, y: 0 };
 
     if (SHAPE_TOOLS.includes(tool)) {
@@ -106,13 +111,10 @@ export const useStore = create<DrawingStore>((set, get) => ({
     set((state) => {
       if (!state.currentPath) return state;
       
-      const newHistory = [...state.history, state.paths];
-      const newPaths = [...state.paths, state.currentPath];
-      
       return {
-        paths: newPaths,
+        paths: [...state.paths, state.currentPath],
         currentPath: null,
-        history: newHistory,
+        undoStack: [...state.undoStack, state.currentPath.id],
         redoStack: []
       };
     }),
@@ -128,10 +130,7 @@ export const useStore = create<DrawingStore>((set, get) => ({
       } else {
         newPaths = [...state.paths, path];
       }
-      return {
-        paths: newPaths,
-        redoStack: []
-      };
+      return { paths: newPaths };
     }),
 
   appendRemotePoint: (id: string, point: Point) => 
@@ -152,46 +151,51 @@ export const useStore = create<DrawingStore>((set, get) => ({
   setRemotePaths: (paths: Path[]) => 
     set(() => ({
       paths,
-      history: [],
+      undoStack: [],
       redoStack: []
     })),
 
-  undo: () => 
-    set((state) => {
-      if (state.history.length === 0) return state;
-      
-      const newHistory = [...state.history];
-      const previousPaths = newHistory.pop();
-      const newRedoStack = [...state.redoStack, state.paths];
-      
-      return {
-        paths: previousPaths || [],
-        history: newHistory,
-        redoStack: newRedoStack,
-        currentPath: null
-      };
-    }),
-  
-  redo: () => 
-    set((state) => {
-      if (state.redoStack.length === 0) return state;
-      
-      const newRedoStack = [...state.redoStack];
-      const nextPaths = newRedoStack.pop();
-      const newHistory = [...state.history, state.paths];
-      
-      return {
-        paths: nextPaths || [],
-        history: newHistory,
-        redoStack: newRedoStack,
-        currentPath: null
-      };
-    }),
-  
+  undo: () => {
+    const { paths, undoStack, redoStack } = get();
+    const stack = [...undoStack];
+    // Skip ids whose path is already gone (e.g. the board was cleared).
+    while (stack.length) {
+      const id = stack.pop()!;
+      const path = paths.find(p => p.id === id);
+      if (path) {
+        set({
+          paths: paths.filter(p => p.id !== id),
+          undoStack: stack,
+          redoStack: [...redoStack, path],
+          currentPath: null
+        });
+        return path;
+      }
+    }
+    set({ undoStack: [] });
+    return null;
+  },
+
+  redo: () => {
+    const { paths, undoStack, redoStack } = get();
+    const path = redoStack[redoStack.length - 1];
+    if (!path) return null;
+    set({
+      paths: [...paths, path],
+      undoStack: [...undoStack, path.id],
+      redoStack: redoStack.slice(0, -1),
+      currentPath: null
+    });
+    return path;
+  },
+
+  removePath: (id: string) =>
+    set((state) => ({ paths: state.paths.filter(p => p.id !== id) })),
+
   clearCanvas: () => set({ 
     paths: [], 
     currentPath: null,
-    history: [],
+    undoStack: [],
     redoStack: []
   })
 }));

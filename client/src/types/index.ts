@@ -19,6 +19,7 @@ export interface ShapeData {
 
 export interface Path {
   id: string;
+  userId?: string;
   tool: DrawingTool;
   points: Point[];
   color: string;
@@ -36,11 +37,13 @@ export interface DrawingState {
 
 export interface DrawingData {
   id: string;
+  /** Author's userId; set by the server, never trusted from the client. */
+  userId?: string;
   point?: Point;
   points: Point[];
   color: string;
   size: number;
-  tool: string;
+  tool: DrawingTool;
   shapeData?: ShapeData;
 }
 
@@ -66,6 +69,8 @@ export interface ServerToClientEvents {
   'client-ready': (data: UserData) => void;
   'users-updated': (users: UserData[]) => void;
   'cursor-updated': (data: { userId: string; position: Point }) => void;
+  'path-removed': (pathId: string) => void;
+  'board-cleared': () => void;
 }
 
 export interface ClientToServerEvents {
@@ -75,6 +80,8 @@ export interface ClientToServerEvents {
   'start-drawing': () => void;
   'stop-drawing': () => void;
   'set-name': (name: string) => void;
+  'remove-path': (pathId: string) => void;
+  'clear-board': () => void;
   'cursor-move': (position: Point) => void;
 }
 

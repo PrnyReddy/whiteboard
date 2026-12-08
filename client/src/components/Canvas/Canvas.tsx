@@ -34,6 +34,8 @@ const Canvas: React.FC<CanvasProps> = ({
     setRemotePath,
     appendRemotePoint,
     setRemotePaths,
+    removePath,
+    clearCanvas,
     setColor
   } = useStore();
 
@@ -183,7 +185,8 @@ const Canvas: React.FC<CanvasProps> = ({
           points: data.points || [],
           color: data.color,
           size: data.size,
-          shapeData: data.shapeData
+          shapeData: data.shapeData,
+          userId: data.userId
         });
       }
       appendRemotePoint(data.id, data.point);
@@ -194,7 +197,8 @@ const Canvas: React.FC<CanvasProps> = ({
         points: data.points,
         color: data.color,
         size: data.size,
-        shapeData: data.shapeData
+        shapeData: data.shapeData,
+        userId: data.userId
       });
     }
   }, [setRemotePath, appendRemotePoint]);
@@ -256,10 +260,14 @@ const Canvas: React.FC<CanvasProps> = ({
       }
     };
     socketRef?.on('cursor-updated', handleCursorUpdate);
+    socketRef?.on('path-removed', removePath);
+    socketRef?.on('board-cleared', clearCanvas);
     return () => {
       socketRef?.off('cursor-updated', handleCursorUpdate);
+      socketRef?.off('path-removed', removePath);
+      socketRef?.off('board-cleared', clearCanvas);
     };
-  }, [socketRef, myUserId]);
+  }, [socketRef, myUserId, removePath, clearCanvas]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const throttledEmitCursor = useCallback(

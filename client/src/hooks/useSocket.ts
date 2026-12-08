@@ -10,6 +10,13 @@ import { getIdentity, saveIdentity } from '@/lib/identity';
 
 const SOCKET_URL = process.env.NEXT_PUBLIC_SOCKET_URL || 'http://localhost:3001';
 
+/** Board edits that other users must see; plain functions so any component can call them. */
+export const boardActions = {
+  savePath: (path: DrawingData) => globalSocket.emit('save-path', path),
+  removePath: (pathId: string) => globalSocket.emit('remove-path', pathId),
+  clearBoard: () => globalSocket.emit('clear-board'),
+};
+
 const emitJoin = (roomId: string) => globalSocket.emit('join-room', { roomId, ...getIdentity() });
 
 export const globalSocket: Socket<ServerToClientEvents, ClientToServerEvents> = io(SOCKET_URL, {
@@ -92,9 +99,7 @@ export const useSocket = () => {
     globalSocket.emit('draw', drawingData);
   }, []);
 
-  const savePath = useCallback((drawingData: DrawingData) => {
-    globalSocket.emit('save-path', drawingData);
-  }, []);
+  const savePath = boardActions.savePath;
 
   const subscribeToDrawing = useCallback((callback: (data: DrawingData) => void) => {
     const handleDrawing = (data: DrawingData) => {

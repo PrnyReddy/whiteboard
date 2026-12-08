@@ -14,7 +14,7 @@ import {
   Point,
   JoinPayload
 } from './types/events';
-import { cleanName, isPoint, parseJoin, pickColor } from './validate';
+import { cleanName, isPoint, parseDrawing, parseJoin, pickColor } from './validate';
 
 const httpServer = createServer((req, res) => {
   if (req.url === '/healthz') {
@@ -52,9 +52,28 @@ Promise.all([
 // Presence: one profile per user in a Redis hash; who is online comes from live sockets.
 const usersKey = (roomId: string) => `room:${roomId}:users`;
 const PRESENCE_TTL_SECONDS = 24 * 60 * 60;
-const boardKey = (roomId: string) => `room:${roomId}:state`;
+// Board = Redis list of path JSON, appended with RPUSH so concurrent saves never overwrite each other.
+const boardKey = (roomId: string) => `room:${roomId}:paths`;
+// Before the list, a board was one JSON string under this key; migrated on first join.
+const legacyBoardKey = (roomId: string) => `room:${roomId}:state`;
 // A board nobody draws on for this long is deleted by Redis.
 const BOARD_TTL_SECONDS = 7 * 24 * 60 * 60;
+const MAX_PATHS_PER_BOARD = 5000;
+
+async function migrateLegacyBoard(roomId: string) {
+  const legacy = await stateClient.get(legacyBoardKey(roomId));
+  if (!legacy) return;
+  const paths = JSON.parse(legacy) as unknown[];
+  if (paths.length) await stateClient.rPush(boardKey(roomId), paths.map(p => JSON.stringify(p)));
+  await stateClient.expire(boardKey(roomId), BOARD_TTL_SECONDS);
+  await stateClient.del(legacyBoardKey(roomId));
+}
+
+async function loadBoard(roomId: string): Promise<DrawingData[]> {
+  await migrateLegacyBoard(roomId);
+  const rows = await stateClient.lRange(boardKey(roomId), 0, -1);
+  return rows.map(row => JSON.parse(row) as DrawingData);
+}
 // Wait before announcing a leave, so a page refresh does not flash the user out of the list.
 const LEAVE_GRACE_MS = 3000;
 // Refresh lastActive from cursor movement at most this often.
@@ -131,8 +150,7 @@ io.on('connection', (socket) => {
 
     try {
       // Always send, even empty: a client switching rooms must drop the previous board.
-      const stateStr = await stateClient.get(boardKey(roomId));
-      socket.emit('room-state', stateStr ? JSON.parse(stateStr) : []);
+      socket.emit('room-state', await loadBoard(roomId));
     } catch (err) {
       console.error('Error fetching state', err);
     }
@@ -149,23 +167,55 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('draw', (data: DrawingData) => {
-    const roomId = socket.data.roomId;
-    if (!roomId) return;
+  socket.on('draw', (raw: DrawingData) => {
+    const { roomId, userId } = socket.data;
+    const data = roomId ? parseDrawing(raw, userId) : null;
+    if (!roomId || !data) return;
     socket.to(roomId).emit('drawing', data);
   });
 
-  socket.on('save-path', async (data: DrawingData) => {
-    const roomId = socket.data.roomId;
-    if (!roomId) return;
+  socket.on('save-path', async (raw: DrawingData) => {
+    const { roomId, userId } = socket.data;
+    const data = roomId ? parseDrawing(raw, userId) : null;
+    if (!roomId || !data) return;
+    delete data.point;
     try {
-      const stateStr = await stateClient.get(boardKey(roomId));
-      const paths = stateStr ? JSON.parse(stateStr) : [];
-      paths.push(data);
-      await stateClient.set(boardKey(roomId), JSON.stringify(paths));
+      if (await stateClient.lLen(boardKey(roomId)) >= MAX_PATHS_PER_BOARD) return;
+      await stateClient.rPush(boardKey(roomId), JSON.stringify(data));
       await stateClient.expire(boardKey(roomId), BOARD_TTL_SECONDS);
+      // Full path to everyone else: covers missed deltas, redo, and carries the author.
+      socket.to(roomId).emit('drawing', data);
     } catch (err) {
       console.error('Error saving path', err);
+    }
+  });
+
+  socket.on('remove-path', async (pathId: string) => {
+    const { roomId, userId } = socket.data;
+    if (!roomId || typeof pathId !== 'string') return;
+    try {
+      const rows = await stateClient.lRange(boardKey(roomId), 0, -1);
+      // Only the author may remove a path (undo is per user).
+      const row = rows.find(r => {
+        const p = JSON.parse(r) as DrawingData;
+        return p.id === pathId && p.userId === userId;
+      });
+      if (!row) return;
+      await stateClient.lRem(boardKey(roomId), 1, row);
+      socket.to(roomId).emit('path-removed', pathId);
+    } catch (err) {
+      console.error('Error removing path', err);
+    }
+  });
+
+  socket.on('clear-board', async () => {
+    const { roomId } = socket.data;
+    if (!roomId) return;
+    try {
+      await stateClient.del([boardKey(roomId), legacyBoardKey(roomId)]);
+      socket.to(roomId).emit('board-cleared');
+    } catch (err) {
+      console.error('Error clearing board', err);
     }
   });
 

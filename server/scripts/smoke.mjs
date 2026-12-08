@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { io } from 'socket.io-client';
+import { createClient } from 'redis';
 
 const URL = process.env.SOCKET_URL || 'http://localhost:3001';
+const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 const room = `smoke-${Date.now().toString(36)}`;
 const sockets = [];
 
@@ -105,6 +107,86 @@ try {
     const drawnInOld = next(a2, 'drawing', () => true, 800);
     a.emit('draw', { id: 'x', points: [], color: '#000000', size: 2, tool: 'pen' });
     await assert.rejects(drawnInOld);
+  });
+
+  // --- board sync ---
+  const board = `${room}-board`;
+  const stroke = (id, extra = {}) => ({ id, points: [{ x: 1, y: 2 }, { x: 3, y: 4 }], color: '#1971c2', size: 4, tool: 'pen', ...extra });
+  const boardState = async (roomId) => {
+    const s = connect();
+    const state = next(s, 'room-state');
+    s.emit('join-room', { roomId, userId: randomUUID() });
+    const paths = await state;
+    s.disconnect();
+    return paths;
+  };
+  const p1 = { userId: randomUUID() };
+  const p2 = { userId: randomUUID() };
+  const s1 = connect();
+  const s2 = connect();
+  await join(s1, { ...p1, roomId: board });
+  await join(s2, { ...p2, roomId: board });
+
+  await check('concurrent saves from two users all persist', async () => {
+    for (let i = 0; i < 25; i++) {
+      s1.emit('save-path', stroke(`a-${i}`));
+      s2.emit('save-path', stroke(`b-${i}`));
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal((await boardState(board)).length, 50);
+  });
+
+  await check('server stamps the author and ignores a forged userId', async () => {
+    s1.emit('save-path', stroke('forged', { userId: p2.userId }));
+    await new Promise((r) => setTimeout(r, 200));
+    const saved = (await boardState(board)).find((p) => p.id === 'forged');
+    assert.equal(saved.userId, p1.userId);
+  });
+
+  await check('malformed strokes are rejected', async () => {
+    const bad = [
+      stroke('bad-tool', { tool: 'laser' }),
+      stroke('bad-size', { size: 999 }),
+      stroke('bad-color', { color: 'red' }),
+      stroke('bad-points', { points: Array.from({ length: 10001 }, () => ({ x: 0, y: 0 })) }),
+      stroke('bad id!'),
+    ];
+    bad.forEach((b) => s1.emit('save-path', b));
+    await new Promise((r) => setTimeout(r, 300));
+    const ids = (await boardState(board)).map((p) => p.id);
+    assert.ok(!ids.some((id) => id.startsWith('bad')), `stored: ${ids.filter((id) => id.startsWith('bad'))}`);
+  });
+
+  await check("a user cannot remove someone else's stroke", async () => {
+    s2.emit('remove-path', 'a-0');
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok((await boardState(board)).some((p) => p.id === 'a-0'));
+  });
+
+  await check('the author can remove their stroke and others are told', async () => {
+    const told = next(s2, 'path-removed');
+    s1.emit('remove-path', 'a-0');
+    assert.equal(await told, 'a-0');
+    assert.ok(!(await boardState(board)).some((p) => p.id === 'a-0'));
+  });
+
+  await check('clear-board empties the board for everyone', async () => {
+    const told = next(s2, 'board-cleared');
+    s1.emit('clear-board');
+    await told;
+    assert.deepEqual(await boardState(board), []);
+  });
+
+  await check('a legacy single-string board is migrated to the list on join', async () => {
+    const legacyRoom = `${room}-legacy`;
+    const redis = createClient({ url: REDIS_URL });
+    await redis.connect();
+    await redis.set(`room:${legacyRoom}:state`, JSON.stringify([stroke('old-1'), stroke('old-2')]));
+    const paths = await boardState(legacyRoom);
+    assert.deepEqual(paths.map((p) => p.id), ['old-1', 'old-2']);
+    assert.equal(await redis.exists(`room:${legacyRoom}:state`), 0);
+    await redis.del(`room:${legacyRoom}:paths`);
+    await redis.quit();
   });
 
   console.log('all smoke checks passed');
